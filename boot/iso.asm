@@ -64,6 +64,18 @@ MIN_SECTORS     equ 512         ; pad the image to 1 MiB
         db      1, %3
 %endmacro
 
+; the models' file names on the CD: -DMODEL_NAME=QWEN2 makes QWEN2.GGUF
+%ifndef MODEL_NAME
+  %define MODEL_NAME MODEL
+%endif
+%ifndef MODEL2_NAME
+  %define MODEL2_NAME MODEL2
+%endif
+%defstr MODEL_STR MODEL_NAME
+%defstr MODEL2_STR MODEL2_NAME
+%strcat MODEL_FILE MODEL_STR, ".GGUF;1"
+%strcat MODEL2_FILE MODEL2_STR, ".GGUF;1"
+
 iso_start:
 ; ---------------------------------------------------------------------
         sector  LBA_PVD                 ; system area (16 empty sectors)
@@ -139,7 +151,10 @@ pvd:    db      1, "CD001", 1, 0
         dirent  LBA_KERNEL, KERNEL_SIZE, 0, "KERNEL.BIN;1"
         dirent  LBA_README, README_SIZE, 0, "README.TXT;1"
 %ifdef MODEL_SIZE
-        dirent  MODEL_LBA, MODEL_SIZE, 0, "MODEL.GGUF;1"   ; the language model, appended by build.ps1
+        dirent  MODEL_LBA, MODEL_SIZE, 0, MODEL_FILE    ; the language model, appended by build.ps1
+%endif
+%ifdef MODEL2_SIZE
+        dirent  MODEL2_LBA, MODEL2_SIZE, 0, MODEL2_FILE ; a second one, straight after it
 %endif
 
 ; ---------------------------------------------------------------------
@@ -147,8 +162,10 @@ pvd:    db      1, "CD001", 1, 0
 readme: db      "NewBliss 1.0", 13, 10
         db      "============", 13, 10, 13, 10
         db      "An operating system for running LLMs: the first openHorizon distro.", 13, 10
-        db      "It boots straight into a chat with the language model in MODEL.GGUF", 13, 10
-        db      "(Qwen2.5 0.5B Instruct, Apache 2.0 licence, by the Qwen team).", 13, 10, 13, 10
+        db      "It boots straight into a chat with the first .GGUF language model here.", 13, 10
+        db      "If there are two, type /models 2 in the chat to switch.", 13, 10, 13, 10
+        db      "NewBliss runs Qwen (by the Qwen team, Alibaba Cloud) and SmolLM2 (by", 13, 10
+        db      "Hugging Face). Both have the Apache 2.0 licence.", 13, 10, 13, 10
         db      "Boot this ISO on a PC or in VirtualBox, VMware or QEMU (legacy BIOS,", 13, 10
         db      "not UEFI) with at least 1.5 GB of RAM and an SSE2 processor.", 13, 10
 README_SIZE     equ $ - readme
@@ -161,7 +178,9 @@ KERNEL_SIZE     equ $ - kernel
 %assign dummy 0
         times   (MIN_SECTORS * SECTOR - ($ - $$)) * (MIN_SECTORS * SECTOR > ($ - $$)) db 0
 iso_end:
-%ifdef MODEL_SIZE
+%ifdef MODEL2_SIZE
+TOTAL_SECTORS   equ MODEL2_LBA + (MODEL2_SIZE + SECTOR - 1) / SECTOR
+%elifdef MODEL_SIZE
 TOTAL_SECTORS   equ (iso_end - iso_start) / SECTOR + (MODEL_SIZE + SECTOR - 1) / SECTOR
 %else
 TOTAL_SECTORS   equ (iso_end - iso_start) / SECTOR

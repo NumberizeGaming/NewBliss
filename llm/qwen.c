@@ -1,4 +1,5 @@
-/* qwen.c - runs Qwen language models (Qwen2, Qwen2.5 and Qwen3) from a GGUF file.
+/* qwen.c - runs small language models from a GGUF file: Qwen (Qwen2, Qwen2.5
+   and Qwen3) and SmolLM2 (Hugging Face's, a Llama-type network).
 
    Plain C with no C library, so it runs inside an operating system kernel
    (NewBliss) as well as in a HorizonOS app (QwenRunner). Before including
@@ -10,7 +11,7 @@
 
    How to chat:
        qw_load(&m, file, size, context, err, sizeof err);
-       qw_chat_reset(&m, system_prompt);
+       qw_chat_reset(&m, qw_system(&m));      (or your own system prompt)
        qw_chat_user(&m, "Hello!");
        loop: r = qw_chat_work(&m, text, sizeof text);
              QW_TEXT: show text (UTF-8)    QW_DONE: the reply is finished
@@ -39,7 +40,7 @@ struct qw_layer { qw_tensor an, wq, wk, wv, wo, bq, bk, bv, qn, kn, fn, wg, wu, 
 
 struct qw {
     /* the model */
-    int arch;                               /* 2: Qwen2 / Qwen2.5, 3: Qwen3 */
+    int arch;                               /* 1: SmolLM2 (Llama), 2: Qwen2 / Qwen2.5, 3: Qwen3 */
     int n_layer, dim, ffn, n_head, n_kv, hd, qdim, kvdim, vocab, ctx, train_ctx;
     float eps, rope_base;
     char name[64];
@@ -295,6 +296,28 @@ static int qw_piece(const qu8 *s, int n, int i) {
     return i + 1;
 }
 
+/* The same for SmolLM2: the GPT-2 split pattern, after every digit has been
+   split off on its own. Only a space can lead a word, contractions are lower
+   case, and punctuation doesn't take the newlines after it. */
+static int qw_piece_smol(const qu8 *s, int n, int i) {
+    if (qw_is_digit(s[i])) return i + 1;
+    if (s[i] == '\'' && i + 1 < n) {
+        qu8 a = s[i + 1], b = i + 2 < n ? s[i + 2] : 0;
+        if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return i + 3;
+        if (a == 's' || a == 't' || a == 'm' || a == 'd') return i + 2;
+    }
+    int j = i;
+    if (s[j] == ' ' && j + 1 < n) j++;
+    if (qw_is_letter(s[j])) { while (j < n && qw_is_letter(s[j])) j++; return j; }
+    int k = j;
+    while (k < n && !qw_is_space(s[k]) && !qw_is_letter(s[k]) && !qw_is_digit(s[k])) k++;
+    if (k > j) return k;
+    j = i;
+    while (j < n && qw_is_space(s[j])) j++;
+    if (j == n || qw_is_digit(s[j]) || j - i < 2) return j > i ? j : i + 1;
+    return j - 1;                                       /* the last space goes with the next word */
+}
+
 static int qw_put_char(qu8 *d, qu32 cp) {
     if (cp < 0x80) { d[0] = (qu8)cp; return 1; }
     d[0] = (qu8)(0xC0 | cp >> 6); d[1] = (qu8)(0x80 | (cp & 63)); return 2;
@@ -335,7 +358,7 @@ int qw_encode(const struct qw *m, const char *text, int *out, int max) {
     const qu8 *s = (const qu8 *)text;
     int n = qw_strlen(text), i = 0, c = 0;
     while (i < n && c < max) {
-        int j = qw_piece(s, n, i);
+        int j = m->arch == 1 ? qw_piece_smol(s, n, i) : qw_piece(s, n, i);
         while (j - i > 200) { c += qw_bpe(m, s + i, 200, out + c, max - c); i += 200; }
         c += qw_bpe(m, s + i, j - i, out + c, max - c);
         i = j;
@@ -404,7 +427,8 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
     qu32 align = 32;
     const qu8 *tok_arr = 0, *merge_arr = 0; qu32 n_tok = 0, n_merge = 0;
     m->eps = 1e-6f; m->rope_base = 10000; m->eot = m->im_start = m->im_end = -1;
-    int key_len = 0;
+    int key_len = 0, smol = 0;
+    const qu8 *label = 0; qu32 label_n = 0;
     for (qu64 k = 0; k < n_kv && !r.bad; k++) {
         const qu8 *key; qu32 kl; qw_rstr(&r, &key, &kl);
         int t = (int)qw_r32(&r);
@@ -412,7 +436,14 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
             const qu8 *s; qu32 l; qw_rstr(&r, &s, &l);
             if (qw_eq(s, l, "qwen2")) m->arch = 2;
             else if (qw_eq(s, l, "qwen3")) m->arch = 3;
-            else { qw_fmt_err(err, es, "This model isn't a Qwen model. Its kind is ", s, l); return 0; }
+            else if (qw_eq(s, l, "llama")) m->arch = 1;
+            else { qw_fmt_err(err, es, "This model isn't a Qwen or SmolLM2 model. Its kind is ", s, l); return 0; }
+            continue;
+        }
+        if (qw_eq(key, kl, "general.size_label") && t == 8) { qw_rstr(&r, &label, &label_n); continue; }
+        if (qw_eq(key, kl, "tokenizer.ggml.pre") && t == 8) {
+            const qu8 *s; qu32 l; qw_rstr(&r, &s, &l);
+            smol = qw_eq(s, l, "smollm");
             continue;
         }
         if (qw_eq(key, kl, "general.name") && t == 8) {
@@ -453,6 +484,8 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
     }
     if (r.bad) { qw_copy(err, es, "This GGUF file looks damaged (cut short?)"); return 0; }
     if (!m->arch) { qw_copy(err, es, "This GGUF file doesn't say what kind of model it is"); return 0; }
+    if (m->arch == 1 && !smol) { qw_copy(err, es, "This is a Llama-type model, but not SmolLM2, the only one of that kind that works so far"); return 0; }
+    if (m->arch == 1) qw_fmt_err(m->name, sizeof m->name, "SmolLM2 ", label, label_n);   /* the file's own name is a training note */
     if (!m->n_layer || !m->dim || !m->n_head || !m->ffn || m->n_layer > 256) { qw_copy(err, es, "This model is missing its sizes"); return 0; }
     if (!m->n_kv) m->n_kv = m->n_head;
     m->hd = key_len ? key_len : m->dim / m->n_head;
@@ -614,6 +647,7 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
     double lb = qw_dlog(m->rope_base);
     for (int i = 0; i < m->hd / 2; i++) m->invf[i] = (float)qw_dexp(-lb * (2.0 * i / m->hd));
     m->temp = 0.7f; m->top_p = 0.8f; m->rep_pen = 1.05f; m->max_gen = 1024;
+    if (m->arch == 1) { m->temp = 0.2f; m->top_p = 0.9f; }     /* what its makers suggest */
     m->rng = 0x9E3779B9u;
     return 1;
 }
@@ -719,6 +753,17 @@ static void qw_add_bias(float *y, const qw_tensor *b, int n) {
 
 static void qw_rope(const struct qw *m, float *v, int heads) {
     int h2 = m->hd / 2;
+    if (m->arch == 1) {                                 /* Llama-type files pair up neighbours */
+        for (int h = 0; h < heads; h++) {
+            float *p = v + h * m->hd;
+            for (int i = 0; i < h2; i++) {
+                float a = p[2 * i], b = p[2 * i + 1], c = m->cosv[i], s = m->sinv[i];
+                p[2 * i] = a * c - b * s;
+                p[2 * i + 1] = a * s + b * c;
+            }
+        }
+        return;
+    }
     for (int h = 0; h < heads; h++) {
         float *p = v + h * m->hd;
         for (int i = 0; i < h2; i++) {
@@ -856,6 +901,13 @@ int qw_sample(struct qw *m) {
 
 static void qw_q(struct qw *m, int t) { if (m->qn < QW_QUEUE) m->queue[m->qn++] = t; }
 static void qw_qtext(struct qw *m, const char *s) { m->qn += qw_encode(m, s, m->queue + m->qn, QW_QUEUE - m->qn); }
+
+/* what to call the model in a chat, and the system prompt it was trained with */
+const char *qw_nick(const struct qw *m) { return m->arch == 1 ? "SmolLM2" : "Qwen"; }
+const char *qw_system(const struct qw *m) {
+    return m->arch == 1 ? "You are a helpful AI assistant named SmolLM, trained by Hugging Face"
+                        : "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+}
 
 /* forget the conversation and start a new one */
 void qw_chat_reset(struct qw *m, const char *system) {

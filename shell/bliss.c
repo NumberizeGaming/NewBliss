@@ -7,7 +7,6 @@
 #define QW_FREE(p) kfree(p)
 #include "qwen.c"
 
-#define SYSTEM "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
 #define C_DIM   A(DGRAY, BLACK)
 #define C_ERR   A(LRED, BLACK)
 #define C_CMD   A(LCYAN, BLACK)
@@ -129,7 +128,7 @@ static bool load(struct fnode *f) {
     g_loaded = true;
     strlcpy(g_path, wh, sizeof g_path);
     qw_seed(&g_m, (u32)rdtsc());
-    qw_chat_reset(&g_m, SYSTEM);
+    qw_chat_reset(&g_m, qw_system(&g_m));
     con_tag(TAG_OK);
     con_printf("%s: %u million weights (%s), remembers %d tokens\n", g_m.name, g_m.n_params_m,
                qw_type_name(g_m.L[0].wq.type), g_m.ctx);
@@ -141,8 +140,10 @@ static bool load_first(void) {
     int n = find_models(ms);
     if (!n) {
         con_cprintf(C_ERR, "No language model found.\n");
-        con_cprintf(C_DIM, "Put a Qwen .gguf file (Q8_0 or Q4_0) on a drive, or in a folder called Models,\n"
-                           "then type chat. Try qwen2.5-0.5b-instruct-q8_0.gguf from huggingface.co/Qwen.\n");
+        con_cprintf(C_DIM, "Put a Qwen or SmolLM2 .gguf file (Q8_0 or Q4_0) on a drive, or in a folder\n"
+                           "called Models, then type chat. Try qwen2.5-0.5b-instruct-q8_0.gguf from\n"
+                           "huggingface.co/Qwen, or smollm2-360m-instruct-q8_0.gguf from\n"
+                           "huggingface.co/HuggingFaceTB.\n");
         return false;
     }
     return load(ms[0]);
@@ -169,7 +170,7 @@ static void w_char(char c) {
 
 static void reply(const char *text) {
     qw_chat_user(&g_m, text);
-    con_cprintf(C_QWEN, "qwen> ");
+    con_cprintf(C_QWEN, g_m.arch == 1 ? "smol> " : "qwen> ");    /* INDENT wide */
     u8 old = g_attr; g_attr = C_REPLY;
     wlen = 0; wcol = INDENT;
     struct qw_ascii conv = { 0, 0 };
@@ -210,8 +211,8 @@ static void reply(const char *text) {
     u32 now = time_ms();
     if (stopped) con_cprintf(C_DIM, "      (stopped)\n");
     if (full) {
-        con_cprintf(C_DIM, "      (This chat is as long as Qwen can remember. Starting a new one.)\n");
-        qw_chat_reset(&g_m, SYSTEM);
+        con_cprintf(C_DIM, "      (This chat is as long as %s can remember. Starting a new one.)\n", qw_nick(&g_m));
+        qw_chat_reset(&g_m, qw_system(&g_m));
     }
     if (got > 1 && now > t_first) {
         u32 tps10 = (u32)(got - 1) * 10000 / (now - t_first);
@@ -273,7 +274,7 @@ static void chat(void) {
             while (*a == ' ') a++;
             const char *c = s + 1;
             if (!strcasecmp(c, "exit") || !strcasecmp(c, "quit") || !strcasecmp(c, "bye")) { con_cprintf(C_DIM, "Type chat to come back.\n"); return; }
-            else if (!strcasecmp(c, "new") || !strcasecmp(c, "reset")) { qw_chat_reset(&g_m, SYSTEM); con_cprintf(C_DIM, "A new chat: Qwen has forgotten the last one.\n\n"); }
+            else if (!strcasecmp(c, "new") || !strcasecmp(c, "reset")) { qw_chat_reset(&g_m, qw_system(&g_m)); con_cprintf(C_DIM, "A new chat: %s has forgotten the last one.\n\n", qw_nick(&g_m)); }
             else if (!strcasecmp(c, "clear") || !strcasecmp(c, "cls")) con_clear();
             else if (!strcasecmp(c, "temp")) {
                 int t = parse_temp(a);
@@ -283,7 +284,7 @@ static void chat(void) {
             else if (!strcasecmp(c, "info")) {
                 con_printf("Model:    %s (%s)\n", g_m.name, g_path);
                 con_printf("Size:     %u million weights, %s, %d layers, %d heads\n", g_m.n_params_m, qw_type_name(g_m.L[0].wq.type), g_m.n_layer, g_m.n_head);
-                con_printf("Memory:   this chat uses %d of the %d tokens Qwen can remember\n", g_m.pos, g_m.ctx);
+                con_printf("Memory:   this chat uses %d of the %d tokens %s can remember\n", g_m.pos, g_m.ctx, qw_nick(&g_m));
                 con_printf("Free RAM: %u MB\n", (heap_total() - heap_used()) >> 20);
             }
             else if (!strcasecmp(c, "models")) { bliss_models(a); if (!g_loaded) return; }

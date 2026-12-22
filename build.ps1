@@ -5,11 +5,13 @@
 # as the C compiler and linker. Nothing else.
 #
 # Usage:  .\build.ps1 -Nasm C:\path\nasm.exe -Zig C:\path\zig.exe -Model C:\path\model.gguf
+#         .\build.ps1 -Model C:\path\qwen.gguf -Model2 C:\path\smollm2.gguf ...   (two models on one CD)
 #         .\build.ps1 -NoModel ...     (a small ISO; NewBliss then looks for a .gguf on your drives)
 param(
     [string]$Nasm = "nasm",
     [string]$Zig = "zig",
     [string]$Model = "models\qwen2.5-0.5b-instruct-q8_0.gguf",
+    [string]$Model2 = "",
     [switch]$NoModel,
     [string]$OutDir = "."
 )
@@ -56,8 +58,8 @@ $sum = [uint32]($sum % 4294967296)
 Invoke-Tool $Nasm @("-f", "bin", "-DBOOT_LBA=24", "-DKERNEL_SECTORS=$sectors", ("-DKERNEL_SUM=0x{0:X8}" -f $sum),
                     "boot/boot.asm", "-o", "build/boot.bin") "boot loader"
 
-# 3. Boot loader + kernel, then the CD image around them. The model goes
-#    after the first 1 MB of the image (sector 512), in its own file entry.
+# 3. Boot loader + kernel, then the CD image around them. The models go
+#    after the first 1 MB of the image (sector 512), in their own file entries.
 $boot = [IO.File]::ReadAllBytes("$PSScriptRoot/build/boot.bin")
 $img = New-Object byte[] ($boot.Length + $padded.Length)
 [Array]::Copy($boot, $img, $boot.Length)
@@ -65,22 +67,36 @@ $img = New-Object byte[] ($boot.Length + $padded.Length)
 [IO.File]::WriteAllBytes("$PSScriptRoot/build/openhorizon.bin", $img)
 $iso = Join-Path $OutDir "NewBliss.iso"
 $isoArgs = @("-f", "bin", "-i", "build/")
-$modelLen = 0
+$models = @(); $names = @()
 if (-not $NoModel) {
-    if (-not (Test-Path $Model)) { throw "No model at $Model. Put a Qwen .gguf there, pass -Model, or build with -NoModel." }
-    $modelLen = (Get-Item $Model).Length
-    if ($modelLen -ge 4GB) { throw "The model must be smaller than 4 GB" }
-    $isoArgs += @("-DMODEL_SIZE=$modelLen", "-DMODEL_LBA=512")
+    $models = @($Model); if ($Model2) { $models += $Model2 }
+    $lba = 512
+    for ($i = 0; $i -lt $models.Count; $i++) {
+        $m = $models[$i]
+        if (-not (Test-Path $m)) { throw "No model at $m. Put a Qwen or SmolLM2 .gguf there, pass -Model, or build with -NoModel." }
+        $len = (Get-Item $m).Length
+        if ($len -ge 4GB) { throw "A model must be smaller than 4 GB" }
+        $def = if ($i) { "MODEL2" } else { "MODEL" }
+        # named after the model, in 8.3 style: qwen2.5-0.5b-instruct-q8_0.gguf is QWEN2.GGUF on the CD
+        $name = if ((Split-Path $m -Leaf) -match '^[A-Za-z][A-Za-z0-9]{0,7}') { $Matches[0].ToUpper() } else { $def }
+        if ($names -contains $name) { $name = $def }
+        $names += $name
+        $isoArgs += @("-D${def}_SIZE=$len", "-D${def}_LBA=$lba", "-D${def}_NAME=$name")
+        $lba += [math]::Ceiling($len / 2048)
+    }
 }
 Invoke-Tool $Nasm ($isoArgs + @("boot/iso.asm", "-o", $iso)) "ISO"
-if ($modelLen) {
+if ($models.Count) {
     if ((Get-Item $iso).Length -ne 512 * 2048) { throw "The image before the model must be exactly 1 MB (the kernel grew too big?)" }
     $out = [IO.File]::Open((Resolve-Path $iso), [IO.FileMode]::Append)
-    $in = [IO.File]::OpenRead((Resolve-Path $Model))
-    $in.CopyTo($out, 4MB)
-    $pad = (2048 - ($modelLen % 2048)) % 2048
-    if ($pad) { $out.Write((New-Object byte[] $pad), 0, $pad) }
-    $in.Close(); $out.Close()
+    foreach ($m in $models) {
+        $in = [IO.File]::OpenRead((Resolve-Path $m))
+        $in.CopyTo($out, 4MB)
+        $pad = (2048 - ($in.Length % 2048)) % 2048
+        if ($pad) { $out.Write((New-Object byte[] $pad), 0, $pad) }
+        $in.Close()
+    }
+    $out.Close()
 }
-Write-Host ("NewBliss.iso: kernel {0} KB ({1} sectors), checksum {2:X8}, model {3}, image {4:N0} bytes" -f [math]::Round($kern.Length / 1024),
-            $sectors, $sum, $(if ($modelLen) { "{0:N0} bytes" -f $modelLen } else { "none" }), (Get-Item $iso).Length)
+Write-Host ("NewBliss.iso: kernel {0} KB ({1} sectors), checksum {2:X8}, models: {3}, image {4:N0} bytes" -f [math]::Round($kern.Length / 1024),
+            $sectors, $sum, $(if ($models.Count) { ($models | ForEach-Object { "{0} ({1:N0} bytes)" -f (Split-Path $_ -Leaf), (Get-Item $_).Length }) -join ", " } else { "none" }), (Get-Item $iso).Length)
