@@ -2,7 +2,7 @@
    The 16 text colours are set to NewBliss's own: a night-purple background
    and six steps from purple to pink (G0..G5) for the logo. The logo is drawn
    with half-block characters, so each of its "pixels" is a square 8x8. */
-#include "oh.h"
+#include <oh.h>
 
 /* VGA text colour c shows the DAC colour dac_index[c] */
 static const u8 dac_index[16] = { 0, 1, 2, 3, 4, 5, 20, 7, 56, 57, 58, 59, 60, 61, 62, 63 };
@@ -26,6 +26,10 @@ static const u8 pal[16][3] = {
 };
 const u8 g_grad[6] = { G0, G1, G2, G3, G4, G5 };
 
+#ifdef POCKET
+u32 look_rgb(int i) { return ((u32)pal[i][0] << 16) | ((u32)pal[i][1] << 8) | pal[i][2]; }   /* the Pi draws the screen itself */
+void look_init(void) {}
+#else
 void look_init(void) {
     inb(0x3DA);                                     /* the attribute controller: back to index mode */
     for (int i = 0; i < 16; i++) {
@@ -33,6 +37,7 @@ void look_init(void) {
         for (int k = 0; k < 3; k++) outb(0x3C9, pal[i][k] >> 2);
     }
 }
+#endif
 
 /* the letters, 10 pixel rows each ('#' on); strokes are two pixels thick */
 struct glyph { int w; const char *r[10]; };

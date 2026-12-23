@@ -29,7 +29,7 @@ typedef __builtin_va_list  va_list;
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
 #define OS_NAME    "NewBliss"
-#define OS_VERSION "1.0"
+#define OS_VERSION "1.1"
 #define OS_BASE    "openHorizon 1.0"
 
 /* ---- port I/O ---- */

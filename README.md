@@ -1,5 +1,7 @@
 # NewBliss
 
+> ⚠️ **Version 1.1 has not been tested very much and might not work.** It has mostly been run in a virtual machine.
+
 **An operating system for running LLMs. The first [openHorizon](https://github.com/NumberizeGaming/openHorizon) distro.**
 
 NewBliss boots straight into a language model. No Windows, no Linux, no Python, no drivers to install: put the CD in, wait for the model to load, and chat with it. The model runs on the processor, inside NewBliss's own kernel, with its own code to read `.gguf` files and run Qwen.
@@ -10,10 +12,10 @@ NewBliss boots straight into a language model. No Windows, no Linux, no Python, 
 
 - **Everything from openHorizon:** the boot loader, the 32-bit kernel, BIOS drives (hard disks, CDs, USB sticks), FAT12/16/32 read and write, ISO 9660, a RAM disk, and the shell with history and Tab completion.
 - **A language model runner** (`llm/qwen.c`), written from scratch:
-  - Reads Qwen2 models in GGUF format, with Q8_0 or Q4_0 weights.
+  - Reads Qwen2, Qwen2.5, Qwen3, SmolLM2, Llama 3 and Gemma 3 models in GGUF format, including Q4_K_M, Q8_0 and Q4_0 files.
   - Runs them with SSE2.
-  - Has its own tokenizer and chat template.
-- **The chat:** type a message and Qwen answers, word by word. Esc stops a reply.
+  - Has its own tokenizers (BPE and SentencePiece) and chat templates.
+- **The chat:** type a message and the model answers, word by word. Esc stops a reply.
 - **Its own look:** night purple, with a purple-to-pink logo.
 
 ## Talking to it
@@ -27,7 +29,7 @@ In the chat, commands start with `/`:
 | Command | What it does |
 |---|---|
 | `/help` | Show the chat commands |
-| `/new` | Start a new chat (Qwen forgets the last one) |
+| `/new` | Start a new chat (the model forgets the last one) |
 | `/temp 0.7` | How adventurous the replies are, from 0 to 1.5. 0 gives the same reply every time |
 | `/info` | Which model, its size, and how much of its memory this chat uses |
 | `/models` | The models NewBliss can see. `/models 2` switches to the second |
@@ -58,7 +60,17 @@ NewBliss looks for `.gguf` files in this order:
 2. The top of each drive, and a folder called `Models` on it.
 3. The RAM disk.
 
-**Tested model:** `qwen2.5-0.5b-instruct-q8_0.gguf` from [Qwen on Hugging Face](https://huggingface.co/Qwen). Other Qwen2 and Qwen2.5 models in Q8_0 or Q4_0 should work, as long as they fit in memory. Qwen2.5 is made by Alibaba Cloud's Qwen team, under the Apache 2.0 license.
+## Which models work
+
+| Family | Tested with | Licence of the model |
+|---|---|---|
+| Qwen2, Qwen2.5 | `qwen2.5-0.5b-instruct-q8_0.gguf` | Apache 2.0 |
+| SmolLM2 | `smollm2-360m-instruct-q8_0.gguf` | Apache 2.0 |
+| Gemma 3 | `gemma-3-270m-it-Q8_0.gguf` | Google's Gemma terms |
+| Qwen3, Llama 3 | not tested yet | each model's own |
+
+Q4_K_M, Q8_0, Q4_0, F16 and F32 files work (tested: Q4_K_M with `qwen2.5-0.5b-instruct-q4_k_m.gguf`). Q5_K_M and Q6_K should work but are not tested; Q2_K and Q3_K files are not read. Q4_K_M files are smaller than Q8_0 but slower to answer here. The model has to fit in memory. Very small models often get facts wrong.
+
 
 ## Try it
 

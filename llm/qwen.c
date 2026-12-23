@@ -1,4 +1,5 @@
-/* qwen.c - runs Qwen language models (Qwen2, Qwen2.5 and Qwen3) from a GGUF file.
+/* qwen.c - runs small language models from a GGUF file: Qwen2, Qwen2.5, Qwen3,
+   Llama-style models (SmolLM2, Llama 3) and Gemma 3.
 
    Plain C with no C library, so it runs inside an operating system kernel
    (NewBliss) as well as in a HorizonOS app (QwenRunner). Before including
@@ -6,7 +7,8 @@
        QW_ALLOC(n)   n bytes of zeroed memory, or 0
        QW_FREE(p)
    The GGUF file stays where it is in memory: the weights are used in place.
-   Weight types: F32, F16, Q8_0 and Q4_0.
+   Weight types: F32, F16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K and Q6_K
+   (so Q4_K_M, Q5_K_M and Q6_K files work).
 
    How to chat:
        qw_load(&m, file, size, context, err, sizeof err);
@@ -27,19 +29,27 @@ typedef unsigned int qu32;
 typedef int qi32;
 typedef unsigned long long qu64;
 
-enum { GT_F32 = 0, GT_F16 = 1, GT_Q4_0 = 2, GT_Q8_0 = 8 };
+enum { GT_F32 = 0, GT_F16 = 1, GT_Q4_0 = 2, GT_Q4_1 = 3, GT_Q5_0 = 6, GT_Q5_1 = 7, GT_Q8_0 = 8,
+       GT_Q4_K = 12, GT_Q5_K = 13, GT_Q6_K = 14 };
 enum { QW_IDLE, QW_BUSY, QW_TEXT, QW_DONE, QW_FULL };
 
 typedef struct { const qu8 *p; int type, ne0, ne1; } qw_tensor;
 
-struct qw_layer { qw_tensor an, wq, wk, wv, wo, bq, bk, bv, qn, kn, fn, wg, wu, wd; };
+struct qw_layer { qw_tensor an, wq, wk, wv, wo, bq, bk, bv, qn, kn, fn, wg, wu, wd, pan, pfn; };
+
+enum { QW_QWEN2 = 2, QW_QWEN3 = 3, QW_LLAMA = 4, QW_GEMMA3 = 5 };
+enum { QW_CHATML, QW_LLAMA3, QW_GEMMA };                /* how a conversation is written */
 
 #define QW_QUEUE 2048
 #define QW_RECENT 64
 
 struct qw {
     /* the model */
-    int arch;                               /* 2: Qwen2 / Qwen2.5, 3: Qwen3 */
+    int arch;                               /* QW_QWEN2 ... QW_GEMMA3 */
+    int tmpl, spm, bos, window;
+    const qu8 *score_p, *type_p;            /* SentencePiece: a score and a kind per token */
+    float rope_local, *invl;                /* Gemma 3: the sliding-window layers */
+    char sys_first[240];                    /* Gemma has no system turn: it goes in the first message */
     int n_layer, dim, ffn, n_head, n_kv, hd, qdim, kvdim, vocab, ctx, train_ctx;
     float eps, rope_base;
     char name[64];
@@ -53,10 +63,10 @@ struct qw {
     qi32 *vh; qu32 vh_mask;                 /* string -> token id + 1 */
     qi32 *mh; qu32 mh_mask;                 /* merge -> rank + 1 */
     qu16 b2u[256]; qu8 u2b[324];            /* GPT-2 byte <-> character map */
-    int im_start, im_end, eot, nl;
+    int im_start, im_end, eot, nl, head_start, head_end;
     /* the state while running */
     float *x, *xb, *xb2, *hb, *hb2, *q, *kc, *vc, *att, *logits, *invf, *cosv, *sinv;
-    qi8 *qx; float *qd;
+    qi8 *qx; float *qd, *qsum;              /* the quantized input: values, scales, sum per block */
     int pos, layer, want_logits, cur;
     /* the chat */
     int queue[QW_QUEUE]; int qn, qi;
@@ -205,18 +215,40 @@ static double qw_rnum(struct qw_rd *r, int t) {
     return 0;
 }
 
+/* a quantized type: how many weights a block holds and how many bytes it takes */
+static int qw_block(int type, int *weights, int *bytes) {
+    int w = 32, b;
+    switch (type) {
+    case GT_Q4_0: b = 18; break;
+    case GT_Q4_1: b = 20; break;
+    case GT_Q5_0: b = 22; break;
+    case GT_Q5_1: b = 24; break;
+    case GT_Q8_0: b = 34; break;
+    case GT_Q4_K: w = 256; b = 144; break;
+    case GT_Q5_K: w = 256; b = 176; break;
+    case GT_Q6_K: w = 256; b = 210; break;
+    default: return 0;
+    }
+    *weights = w; *bytes = b;
+    return 1;
+}
+
 static qu32 qw_tbytes(int type, int ne0, int ne1) {
     qu32 row;
+    int w, b;
     if (type == GT_F32) row = (qu32)ne0 * 4;
     else if (type == GT_F16) row = (qu32)ne0 * 2;
-    else if (type == GT_Q8_0) row = (qu32)ne0 / 32 * 34;
-    else if (type == GT_Q4_0) row = (qu32)ne0 / 32 * 18;
+    else if (qw_block(type, &w, &b)) row = (qu32)ne0 / (qu32)w * (qu32)b;
     else return 0;
     return row * (qu32)ne1;
 }
 
 static const char *qw_type_name(int t) {
-    switch (t) { case GT_F32: return "F32"; case GT_F16: return "F16"; case GT_Q4_0: return "Q4_0"; case GT_Q8_0: return "Q8_0"; }
+    switch (t) {
+    case GT_F32: return "F32"; case GT_F16: return "F16"; case GT_Q4_0: return "Q4_0"; case GT_Q4_1: return "Q4_1";
+    case GT_Q5_0: return "Q5_0"; case GT_Q5_1: return "Q5_1"; case GT_Q8_0: return "Q8_0"; case GT_Q4_K: return "Q4_K";
+    case GT_Q5_K: return "Q5_K"; case GT_Q6_K: return "Q6_K";
+    }
     return "?";
 }
 
@@ -330,9 +362,63 @@ static int qw_bpe(const struct qw *m, const qu8 *text, int n, int *out, int max)
     return c;
 }
 
+static float qw_score(const struct qw *m, int id) {
+    union { qu32 u; float f; } c; const qu8 *p = m->score_p + 4 * (qu32)id;
+    c.u = p[0] | p[1] << 8 | p[2] << 16 | (qu32)p[3] << 24;
+    return c.f;
+}
+static int qw_kind(const struct qw *m, int id) { return m->type_p ? m->type_p[4 * (qu32)id] : 1; }   /* 3: control, 6: byte */
+
+/* SentencePiece, as llama.cpp does it: start from single characters and keep
+   joining the neighbours that make the highest-scoring token. */
+static int qw_spm_piece(const struct qw *m, const qu8 *s, int n, int *out, int max) {
+    int st[512], ln[512], ns = 0;
+    for (int i = 0; i < n && ns < 512; ) {
+        int l = s[i] >= 0xF0 ? 4 : s[i] >= 0xE0 ? 3 : s[i] >= 0xC0 ? 2 : 1;
+        if (i + l > n) l = n - i;
+        st[ns] = i; ln[ns] = l; ns++; i += l;
+    }
+    while (ns > 1) {
+        int best = -1; float bs = -1e30f;
+        for (int k = 0; k < ns - 1; k++) {
+            int id = qw_vocab_id(m, s + st[k], (qu32)(ln[k] + ln[k + 1]));
+            if (id >= 0 && qw_kind(m, id) != 3 && qw_score(m, id) > bs) { bs = qw_score(m, id); best = k; }
+        }
+        if (best < 0) break;
+        ln[best] += ln[best + 1];
+        for (int k = best + 1; k < ns - 1; k++) { st[k] = st[k + 1]; ln[k] = ln[k + 1]; }
+        ns--;
+    }
+    int c = 0;
+    for (int k = 0; k < ns && c < max; k++) {
+        int id = qw_vocab_id(m, s + st[k], (qu32)ln[k]);
+        if (id >= 0) { out[c++] = id; continue; }
+        for (int b = st[k]; b < st[k] + ln[k] && c < max; b++) {       /* unknown: byte by byte */
+            qu8 t[6] = { '<', '0', 'x', "0123456789ABCDEF"[s[b] >> 4], "0123456789ABCDEF"[s[b] & 15], '>' };
+            id = qw_vocab_id(m, t, 6);
+            if (id >= 0) out[c++] = id;
+        }
+    }
+    return c;
+}
+static int qw_spm(const struct qw *m, const char *text, int *out, int max) {
+    qu8 buf[640]; int n = 0, c = 0;
+    for (const qu8 *p = (const qu8 *)text; ; p++) {
+        /* encode what has been gathered before a new word, a newline, or when full */
+        if (n && (!*p || *p == ' ' || *p == '\n' || buf[n - 1] == '\n' || (n > 600 && (*p & 0xC0) != 0x80))) {
+            c += qw_spm_piece(m, buf, n, out + c, max - c); n = 0;
+        }
+        if (!*p || c >= max) break;
+        if (*p == ' ') { buf[n++] = 0xE2; buf[n++] = 0x96; buf[n++] = 0x81; }   /* U+2581 */
+        else buf[n++] = *p;
+    }
+    return c;
+}
+
 /* text (UTF-8) -> token ids; returns how many */
 int qw_encode(const struct qw *m, const char *text, int *out, int max) {
     const qu8 *s = (const qu8 *)text;
+    if (m->spm) return qw_spm(m, text, out, max);
     int n = qw_strlen(text), i = 0, c = 0;
     while (i < n && c < max) {
         int j = qw_piece(s, n, i);
@@ -348,6 +434,20 @@ int qw_decode(const struct qw *m, int tok, char *out, int size) {
     int n = 0;
     if (tok < 0 || tok >= m->vocab || tok == m->im_start || tok == m->im_end || tok == m->eot) { out[0] = 0; return 0; }
     const qu8 *s = m->ts[tok]; qu32 l = m->tl[tok];
+    if (tok == m->bos || tok == m->head_start || tok == m->head_end) { out[0] = 0; return 0; }
+    if (m->spm) {
+        int kind = qw_kind(m, tok);
+        if (kind == 3) { out[0] = 0; return 0; }
+        if (l == 6 && s[0] == '<' && s[1] == '0' && s[2] == 'x' && s[5] == '>') {
+            int hi = s[3] <= '9' ? s[3] - '0' : s[3] - 'A' + 10, lo = s[4] <= '9' ? s[4] - '0' : s[4] - 'A' + 10;
+            if (size > 1) out[n++] = (char)(hi << 4 | lo);
+        } else for (qu32 i = 0; i < l && n < size - 1; ) {
+            if (i + 2 < l && s[i] == 0xE2 && s[i + 1] == 0x96 && s[i + 2] == 0x81) { out[n++] = ' '; i += 3; }
+            else out[n++] = (char)s[i++];
+        }
+        out[n] = 0;
+        return n;
+    }
     for (qu32 i = 0; i < l && n < size - 1; ) {
         qu32 cp; int k;
         if (s[i] < 0x80) { cp = s[i]; k = 1; }
@@ -371,18 +471,18 @@ static int qw_tensor_set(qw_tensor *t, const qu8 *data, int type, int ne0, int n
 static int qw_need(qw_tensor *t, int ne0, int ne1, const char *what, char *err, int es) {
     if (!t->p) { qw_fmt_err(err, es, "This model has no ", (const qu8 *)what, (qu32)qw_strlen(what)); return 0; }
     if (t->ne0 != ne0 || t->ne1 != ne1) { qw_fmt_err(err, es, "This model has an odd shape: ", (const qu8 *)what, (qu32)qw_strlen(what)); return 0; }
-    if (t->type != GT_F32 && t->type != GT_F16 && t->type != GT_Q8_0 && t->type != GT_Q4_0) {
-        const char *tn = "Q4_K, Q5_K, Q6_K or another type";
-        qw_fmt_err(err, es, "This model uses a weight type QwenRunner can't read yet (it reads F32, F16, Q8_0 and Q4_0). Try a Q8_0 or Q4_0 file. Found ", (const qu8 *)tn, (qu32)qw_strlen(tn));
+    int w = 0, b = 0;
+    if (t->type != GT_F32 && t->type != GT_F16 && !qw_block(t->type, &w, &b)) {
+        qw_copy(err, es, "This model uses a weight type that can't be read yet. Try a Q4_K_M, Q8_0 or Q4_0 file.");
         return 0;
     }
-    if ((t->type == GT_Q8_0 || t->type == GT_Q4_0) && ne0 % 32) { qw_copy(err, es, "Quantized rows must be a multiple of 32 long"); return 0; }
+    if (w && ne0 % w) { qw_copy(err, es, "A quantized row has an odd length"); return 0; }
     return 1;
 }
 
 void qw_free(struct qw *m) {
-    void *p[] = { m->L, m->f16, m->ts, m->tl, m->ms, m->ml, m->vh, m->mh, m->x, m->xb, m->xb2, m->hb, m->hb2, m->q,
-                  m->kc, m->vc, m->att, m->logits, m->invf, m->cosv, m->sinv, m->qx, m->qd, m->cand };
+    void *p[] = { m->L, m->f16, m->ts, m->tl, m->ms, m->ml, m->vh, m->mh, m->x, m->xb, m->xb2, m->invl, m->hb, m->hb2, m->q,
+                  m->kc, m->vc, m->att, m->logits, m->invf, m->cosv, m->sinv, m->qx, m->qd, m->qsum, m->cand };
     for (unsigned i = 0; i < sizeof p / sizeof p[0]; i++) if (p[i]) QW_FREE(p[i]);
     qu8 *b = (qu8 *)m;
     for (unsigned i = 0; i < sizeof *m; i++) b[i] = 0;
@@ -402,17 +502,21 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
     qu64 n_t = qw_r64(&r), n_kv = qw_r64(&r);
     if (n_t > 100000 || n_kv > 100000) { qw_copy(err, es, "This GGUF file looks damaged"); return 0; }
     qu32 align = 32;
-    const qu8 *tok_arr = 0, *merge_arr = 0; qu32 n_tok = 0, n_merge = 0;
-    m->eps = 1e-6f; m->rope_base = 10000; m->eot = m->im_start = m->im_end = -1;
+    const qu8 *tok_arr = 0, *merge_arr = 0; qu32 n_tok = 0, n_merge = 0, n_score = 0;
+    int bos_id = -1;
+    m->eps = 1e-6f; m->rope_base = 10000; m->eot = m->im_start = m->im_end = m->bos = m->head_start = m->head_end = -1;
+    m->rope_local = 10000;
     int key_len = 0;
     for (qu64 k = 0; k < n_kv && !r.bad; k++) {
         const qu8 *key; qu32 kl; qw_rstr(&r, &key, &kl);
         int t = (int)qw_r32(&r);
         if (qw_eq(key, kl, "general.architecture") && t == 8) {
             const qu8 *s; qu32 l; qw_rstr(&r, &s, &l);
-            if (qw_eq(s, l, "qwen2")) m->arch = 2;
-            else if (qw_eq(s, l, "qwen3")) m->arch = 3;
-            else { qw_fmt_err(err, es, "This model isn't a Qwen model. Its kind is ", s, l); return 0; }
+            if (qw_eq(s, l, "qwen2")) m->arch = QW_QWEN2;
+            else if (qw_eq(s, l, "qwen3")) m->arch = QW_QWEN3;
+            else if (qw_eq(s, l, "llama")) m->arch = QW_LLAMA;
+            else if (qw_eq(s, l, "gemma3")) m->arch = QW_GEMMA3;
+            else { qw_fmt_err(err, es, "This kind of model isn't supported (Qwen, Llama, SmolLM2 and Gemma 3 are). It is ", s, l); return 0; }
             continue;
         }
         if (qw_eq(key, kl, "general.name") && t == 8) {
@@ -427,6 +531,18 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
             if (et != 8) { r.bad = 1; break; }
             tok_arr = r.p;
             for (qu32 i = 0; i < n_tok && !r.bad; i++) { const qu8 *s; qu32 l; qw_rstr(&r, &s, &l); }
+            continue;
+        }
+        if (qw_eq(key, kl, "tokenizer.ggml.model") && t == 8) {
+            const qu8 *s; qu32 l; qw_rstr(&r, &s, &l);
+            if (qw_eq(s, l, "llama") || qw_eq(s, l, "gemma4")) m->spm = 1;
+            continue;
+        }
+        if ((qw_eq(key, kl, "tokenizer.ggml.scores") || qw_eq(key, kl, "tokenizer.ggml.token_type")) && t == 9) {
+            int et = (int)qw_r32(&r); qu64 cnt = qw_r64(&r);
+            if ((et != 6 && et != 5) || cnt * 4 > (qu64)(r.end - r.p)) { r.bad = 1; break; }
+            if (et == 6) { m->score_p = r.p; n_score = (qu32)cnt; } else m->type_p = r.p;
+            r.p += (qu32)cnt * 4;
             continue;
         }
         if (qw_eq(key, kl, "tokenizer.ggml.merges") && t == 9) {
@@ -444,7 +560,10 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
             else if (qw_ends(key, kl, ".attention.head_count")) m->n_head = (int)v;
             else if (qw_ends(key, kl, ".attention.head_count_kv")) m->n_kv = (int)v;
             else if (qw_ends(key, kl, ".attention.key_length")) key_len = (int)v;
+            else if (qw_ends(key, kl, ".rope.local.freq_base")) m->rope_local = (float)v;
             else if (qw_ends(key, kl, ".rope.freq_base")) m->rope_base = (float)v;
+            else if (qw_ends(key, kl, ".attention.sliding_window")) m->window = (int)v;
+            else if (qw_eq(key, kl, "tokenizer.ggml.bos_token_id")) bos_id = (int)v;
             else if (qw_ends(key, kl, ".attention.layer_norm_rms_epsilon")) m->eps = (float)v;
             else if (qw_ends(key, kl, ".context_length")) m->train_ctx = (int)v;
             continue;
@@ -459,7 +578,9 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
     if (m->hd > 512 || m->hd % 2 || m->n_head % m->n_kv) { qw_copy(err, es, "This model has an odd attention shape"); return 0; }
     m->qdim = m->n_head * m->hd; m->kvdim = m->n_kv * m->hd;
     if (!tok_arr || !n_tok) { qw_copy(err, es, "This model has no tokenizer"); return 0; }
-    if (!merge_arr) { qw_copy(err, es, "This model's tokenizer has no merges"); return 0; }
+    if (m->spm) { if (!m->score_p || n_score != n_tok) { qw_copy(err, es, "This model's tokenizer has no scores"); return 0; } }
+    else if (!merge_arr) { qw_copy(err, es, "This model's tokenizer has no merges"); return 0; }
+    if (!merge_arr) n_merge = 0;
 
     int fail = 0;
     m->L = qw_alloc(sizeof(struct qw_layer) * (qu32)m->n_layer, &fail);
@@ -516,6 +637,8 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
                 else if (qw_eq(rest, rl, "attn_q_norm.weight")) dst = &L->qn;
                 else if (qw_eq(rest, rl, "attn_k_norm.weight")) dst = &L->kn;
                 else if (qw_eq(rest, rl, "ffn_norm.weight")) dst = &L->fn;
+                else if (qw_eq(rest, rl, "post_attention_norm.weight")) dst = &L->pan;
+                else if (qw_eq(rest, rl, "post_ffw_norm.weight")) dst = &L->pfn;
                 else if (qw_eq(rest, rl, "ffn_gate.weight")) dst = &L->wg;
                 else if (qw_eq(rest, rl, "ffn_up.weight")) dst = &L->wu;
                 else if (qw_eq(rest, rl, "ffn_down.weight")) dst = &L->wd;
@@ -542,6 +665,11 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
         if (L->bv.p && !qw_need(&L->bv, m->kvdim, 1, "attn_v.bias", err, es)) return 0;
         if (L->qn.p && !qw_need(&L->qn, m->hd, 1, "attn_q_norm", err, es)) return 0;
         if (L->kn.p && !qw_need(&L->kn, m->hd, 1, "attn_k_norm", err, es)) return 0;
+        if (m->arch == QW_GEMMA3 && (!qw_need(&L->pan, m->dim, 1, "post_attention_norm", err, es) ||
+                !qw_need(&L->pfn, m->dim, 1, "post_ffw_norm", err, es) || L->pan.type != GT_F32 || L->pfn.type != GT_F32)) {
+            if (!err[0]) qw_copy(err, es, "Norm weights must be F32");
+            return 0;
+        }
         if (L->an.type != GT_F32 || L->fn.type != GT_F32 || (L->bq.p && L->bq.type != GT_F32)) { qw_copy(err, es, "Norm weights must be F32"); return 0; }
     }
     if (m->onorm.type != GT_F32) { qw_copy(err, es, "Norm weights must be F32"); return 0; }
@@ -562,7 +690,7 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
         while (m->vh[h]) h = (h + 1) & m->vh_mask;
         m->vh[h] = (qi32)i + 1;
     }
-    struct qw_rd mr = { merge_arr, (const qu8 *)file + size, 0 };
+    struct qw_rd mr = { merge_arr ? merge_arr : (const qu8 *)file, (const qu8 *)file + size, 0 };
     m->n_merge = (int)n_merge;
     for (qu32 i = 0; i < n_merge; i++) {
         qw_rstr(&mr, &m->ms[i], &m->ml[i]);
@@ -578,11 +706,24 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
         }
         for (int b = 0; b < 256; b++) m->u2b[m->b2u[b]] = (qu8)b;
     }
-    m->im_start = qw_vocab_id(m, (const qu8 *)"<|im_start|>", 12);
-    m->im_end = qw_vocab_id(m, (const qu8 *)"<|im_end|>", 10);
-    m->eot = qw_vocab_id(m, (const qu8 *)"<|endoftext|>", 13);
-    { qu8 nlc[2]; int l = qw_put_char(nlc, m->b2u['\n']); m->nl = qw_vocab_id(m, nlc, (qu32)l); }
-    if (m->im_start < 0 || m->im_end < 0 || m->nl < 0) { qw_copy(err, es, "This model has no chat tokens (<|im_start|>)"); return 0; }
+#define QW_ID(str) qw_vocab_id(m, (const qu8 *)(str), (qu32)qw_strlen(str))
+    if (m->spm) m->nl = QW_ID("\n");
+    else { qu8 nlc[2]; int l = qw_put_char(nlc, m->b2u['\n']); m->nl = qw_vocab_id(m, nlc, (qu32)l); }
+    if (m->arch == QW_GEMMA3) {
+        m->tmpl = QW_GEMMA; m->bos = bos_id >= 0 ? bos_id : QW_ID("<bos>");
+        m->im_start = QW_ID("<start_of_turn>"); m->im_end = QW_ID("<end_of_turn>"); m->eot = QW_ID("<eos>");
+        if (!m->window) m->window = 512;
+    } else if (QW_ID("<|im_start|>") >= 0) {
+        m->tmpl = QW_CHATML;
+        m->im_start = QW_ID("<|im_start|>"); m->im_end = QW_ID("<|im_end|>"); m->eot = QW_ID("<|endoftext|>");
+    } else if (QW_ID("<|start_header_id|>") >= 0) {
+        m->tmpl = QW_LLAMA3; m->bos = QW_ID("<|begin_of_text|>");
+        m->head_start = QW_ID("<|start_header_id|>"); m->head_end = QW_ID("<|end_header_id|>");
+        m->im_start = m->head_start; m->im_end = QW_ID("<|eot_id|>"); m->eot = QW_ID("<|end_of_text|>");
+        if (m->head_end < 0) m->im_end = -1;
+    }
+    if (m->im_start < 0 || m->im_end < 0 || m->nl < 0) { qw_copy(err, es, "This model's way of chatting isn't supported yet (ChatML, Llama 3 and Gemma are)"); return 0; }
+#undef QW_ID
 
     /* the working memory */
     if (ctx < 64) ctx = 64;
@@ -591,13 +732,14 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
     int big = m->dim; if (m->qdim > big) big = m->qdim; if (m->ffn > big) big = m->ffn;
     m->f16 = qw_alloc(65536 * 4, &fail);
     m->x = qw_alloc(4 * (qu32)m->dim, &fail); m->xb = qw_alloc(4 * (qu32)big, &fail); m->xb2 = qw_alloc(4 * (qu32)m->dim, &fail);
-    m->hb = qw_alloc(4 * (qu32)m->ffn, &fail); m->hb2 = qw_alloc(4 * (qu32)m->ffn, &fail);
+    m->hb = qw_alloc(4 * (qu32)m->ffn, &fail); m->invl = qw_alloc(4 * (qu32)m->hd, &fail); m->hb2 = qw_alloc(4 * (qu32)m->ffn, &fail);
     m->q = qw_alloc(4 * (qu32)m->qdim, &fail);
     m->att = qw_alloc(4 * (qu32)ctx, &fail);
     m->logits = qw_alloc(4 * (qu32)m->vocab, &fail);
     m->cand = qw_alloc(4 * 1024, &fail);
     m->invf = qw_alloc(4 * (qu32)m->hd, &fail); m->cosv = qw_alloc(4 * (qu32)m->hd, &fail); m->sinv = qw_alloc(4 * (qu32)m->hd, &fail);
     m->qx = qw_alloc((qu32)big + 64, &fail); m->qd = qw_alloc(4 * ((qu32)big / 32 + 2), &fail);
+    m->qsum = qw_alloc(4 * ((qu32)big / 32 + 2), &fail);
     if (fail) { qw_copy(err, es, "Not enough memory"); return 0; }
     qu32 kv = 4u * (qu32)m->n_layer * (qu32)ctx * (qu32)m->kvdim;
     m->kc = QW_ALLOC(kv); m->vc = m->kc ? QW_ALLOC(kv) : 0;
@@ -613,6 +755,8 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
     }
     double lb = qw_dlog(m->rope_base);
     for (int i = 0; i < m->hd / 2; i++) m->invf[i] = (float)qw_dexp(-lb * (2.0 * i / m->hd));
+    lb = qw_dlog(m->rope_local);
+    for (int i = 0; i < m->hd / 2; i++) m->invl[i] = (float)qw_dexp(-lb * (2.0 * i / m->hd));
     m->temp = 0.7f; m->top_p = 0.8f; m->rep_pen = 1.05f; m->max_gen = 1024;
     m->rng = 0x9E3779B9u;
     return 1;
@@ -622,16 +766,69 @@ int qw_load(struct qw *m, const void *file, qu32 size, int ctx, char *err, int e
 
 static float qw_h2f(const struct qw *m, const qu8 *p) { return m->f16[p[0] | p[1] << 8]; }
 
+static int qw_quantized(const qw_tensor *w) { int a, b; return qw_block(w->type, &a, &b); }
+
 static void qw_quant(struct qw *m, const float *x, int n) {
     for (int b = 0; b < n / 32; b++) {
         float amax = 0;
         for (int i = 0; i < 32; i++) { float a = x[b * 32 + i]; if (a < 0) a = -a; if (a > amax) amax = a; }
         float d = amax / 127.0f, id = d ? 1.0f / d : 0;
         m->qd[b] = d;
+        int sum = 0;
         for (int i = 0; i < 32; i++) {
             float v = x[b * 32 + i] * id;
-            m->qx[b * 32 + i] = (qi8)(int)(v >= 0 ? v + 0.5f : v - 0.5f);
+            qi8 q = (qi8)(int)(v >= 0 ? v + 0.5f : v - 0.5f);
+            m->qx[b * 32 + i] = q;
+            sum += q;
         }
+        m->qsum[b] = (float)sum;
+    }
+}
+
+/* bit i of b -> bit 4 of byte i */
+static qu64 qw_bits5(qu32 b) {
+    qu64 x = b * 0x0101010101010101ull & 0x8040201008040201ull;
+    return ((x + 0x7F7F7F7F7F7F7F7Full) >> 7 & 0x0101010101010101ull) << 4;
+}
+
+/* The other quantized types, 32 weights at a time (group g of a row, laid out
+   as in llama.cpp): weight i = scale[i / 16] * q[i] + *off. */
+static void qw_group(const struct qw *m, int type, const qu8 *row, int g, qi8 *q, float *scale, float *off) {
+    if (type == GT_Q4_1 || type == GT_Q5_0 || type == GT_Q5_1) {
+        const qu8 *p = row + (qu32)g * (type == GT_Q4_1 ? 20u : type == GT_Q5_0 ? 22u : 24u);
+        float d = qw_h2f(m, p);
+        float min = type == GT_Q5_0 ? 0 : qw_h2f(m, p + 2);
+        const qu8 *a = p + (type == GT_Q5_0 ? 2 : 4);
+        qu64 lo, hi = 0;                                   /* 16 bytes of nibbles, eight at a time */
+        qu32 high = 0;
+        if (type != GT_Q4_1) { high = a[0] | a[1] << 8 | a[2] << 16 | (qu32)a[3] << 24; a += 4; }
+        for (int half = 0; half < 2; half++) {
+            __builtin_memcpy(&lo, a + half * 8, 8);
+            hi = lo >> 4 & 0x0F0F0F0F0F0F0F0Full; lo &= 0x0F0F0F0F0F0F0F0Full;
+            lo |= qw_bits5(high >> (half * 8) & 255); hi |= qw_bits5(high >> (16 + half * 8) & 255);
+            __builtin_memcpy(q + half * 8, &lo, 8); __builtin_memcpy(q + 16 + half * 8, &hi, 8);
+        }
+        if (type == GT_Q5_0) min = -16.0f * d;              /* Q5_0 counts from -16 */
+        scale[0] = scale[1] = d; *off = min;
+    } else if (type == GT_Q4_K || type == GT_Q5_K) {
+        const qu8 *p = row + (qu32)(g / 8) * (type == GT_Q4_K ? 144u : 176u);
+        const qu8 *sc = p + 4, *qh = p + 16, *a = p + (type == GT_Q4_K ? 16 : 48) + (g % 8 / 2) * 32;
+        int k = g % 8, shift = (k & 1) * 4, s, mn;               /* k: which scale and minimum */
+        if (k < 4) { s = sc[k] & 63; mn = sc[k + 4] & 63; }
+        else { s = (sc[k + 4] & 15) | ((sc[k - 4] >> 6) << 4); mn = (sc[k + 4] >> 4) | ((sc[k] >> 6) << 4); }
+        if (type == GT_Q4_K) for (int l = 0; l < 32; l++) q[l] = (qi8)(a[l] >> shift & 15);
+        else for (int l = 0; l < 32; l++) q[l] = (qi8)((a[l] >> shift & 15) | ((qh[l] >> k & 1) << 4));
+        scale[0] = scale[1] = qw_h2f(m, p) * (float)s;
+        *off = -qw_h2f(m, p + 2) * (float)mn;
+    } else {                                                        /* Q6_K */
+        const qu8 *p = row + (qu32)(g / 8) * 210u;
+        int n = g % 8 / 4, part = g % 4;
+        const qu8 *a = p + n * 64 + (part & 1) * 32, *qh = p + 128 + n * 32;
+        const qi8 *sc = (const qi8 *)(p + 192) + n * 8 + part * 2;
+        float d = qw_h2f(m, p + 208);
+        for (int l = 0; l < 32; l++)
+            q[l] = (qi8)((int)((a[l] >> ((part >> 1) * 4) & 15) | ((qh[l] >> (part * 2) & 3) << 4)) - 32);
+        scale[0] = d * (float)sc[0]; scale[1] = d * (float)sc[1]; *off = 0;
     }
 }
 
@@ -664,6 +861,24 @@ static void qw_mv(struct qw *m, const qw_tensor *w, const float *x, float *y) {
             }
             y[r] = s;
         }
+    } else if (qw_quantized(w)) {
+        int bw = 32, bs = 0, nb = n / 32;
+        qw_block(w->type, &bw, &bs);
+        qu32 stride = (qu32)(n / bw) * (qu32)bs;
+        const qu8 *row = w->p;
+        for (int r = 0; r < rows; r++, row += stride) {
+            float s = 0;
+            for (int b = 0; b < nb; b++) {
+                qi8 q[32]; float sc[2], off;
+                qw_group(m, w->type, row, b, q, sc, &off);
+                const qi8 *c = m->qx + b * 32;
+                int i0 = 0, i1 = 0;
+                for (int j = 0; j < 16; j++) i0 += q[j] * c[j];
+                for (int j = 16; j < 32; j++) i1 += q[j] * c[j];
+                s += m->qd[b] * (sc[0] * (float)i0 + sc[1] * (float)i1 + off * m->qsum[b]);
+            }
+            y[r] = s;
+        }
     } else if (w->type == GT_F16) {
         const qu8 *p = w->p;
         for (int r = 0; r < rows; r++) {
@@ -693,6 +908,15 @@ static void qw_row(const struct qw *m, const qw_tensor *w, int r, float *out) {
             float d = qw_h2f(m, p);
             for (int j = 0; j < 16; j++) { out[b * 32 + j] = d * ((p[2 + j] & 15) - 8); out[b * 32 + j + 16] = d * ((p[2 + j] >> 4) - 8); }
         }
+    } else if (qw_quantized(w)) {
+        int bw = 32, bs = 0;
+        qw_block(w->type, &bw, &bs);
+        const qu8 *row = w->p + (qu32)r * (qu32)(n / bw) * (qu32)bs;
+        for (int b = 0; b < n / 32; b++) {
+            qi8 q[32]; float sc[2], off;
+            qw_group(m, w->type, row, b, q, sc, &off);
+            for (int j = 0; j < 32; j++) out[b * 32 + j] = sc[j / 16] * q[j] + off;
+        }
     } else if (w->type == GT_F16) {
         const qu8 *p = w->p + (qu32)r * (qu32)n * 2;
         for (int j = 0; j < n; j++) out[j] = qw_h2f(m, p + 2 * j);
@@ -702,7 +926,6 @@ static void qw_row(const struct qw *m, const qw_tensor *w, int r, float *out) {
     }
 }
 
-static int qw_quantized(const qw_tensor *w) { return w->type == GT_Q8_0 || w->type == GT_Q4_0; }
 
 static void qw_rmsnorm(float *o, const float *x, const float *w, int n, float eps) {
     float ss = 0;
@@ -719,14 +942,19 @@ static void qw_add_bias(float *y, const qw_tensor *b, int n) {
 
 static void qw_rope(const struct qw *m, float *v, int heads) {
     int h2 = m->hd / 2;
+    /* Llama files rotate neighbouring pairs; Qwen and Gemma rotate the two halves */
+    int step = m->arch == QW_LLAMA ? 2 : 1, gap = m->arch == QW_LLAMA ? 1 : h2;
     for (int h = 0; h < heads; h++) {
         float *p = v + h * m->hd;
         for (int i = 0; i < h2; i++) {
-            float a = p[i], b = p[i + h2], c = m->cosv[i], s = m->sinv[i];
-            p[i] = a * c - b * s;
-            p[i + h2] = a * s + b * c;
+            float a = p[i * step], b = p[i * step + gap], c = m->cosv[i], s = m->sinv[i];
+            p[i * step] = a * c - b * s;
+            p[i * step + gap] = a * s + b * c;
         }
     }
+}
+static void qw_angles(struct qw *m, const float *invf) {
+    for (int i = 0; i < m->hd / 2; i++) qw_sincos((double)m->pos * invf[i], &m->sinv[i], &m->cosv[i]);
 }
 
 /* start the network on one token at position m->pos */
@@ -734,7 +962,10 @@ void qw_feed(struct qw *m, int tok, int want_logits) {
     if (tok < 0 || tok >= m->vocab) tok = m->nl;
     qw_row(m, &m->embd, tok, m->x);
     m->layer = 0; m->want_logits = want_logits; m->cur = tok;
-    for (int i = 0; i < m->hd / 2; i++) qw_sincos((double)m->pos * m->invf[i], &m->sinv[i], &m->cosv[i]);
+    if (m->arch == QW_GEMMA3) {                              /* Gemma scales its embeddings up */
+        float k = qw_sqrtf((float)m->dim);
+        for (int i = 0; i < m->dim; i++) m->x[i] *= k;
+    } else qw_angles(m, m->invf);
 }
 
 /* one layer (or the final output); returns 1 when the token is done */
@@ -761,6 +992,12 @@ int qw_step(struct qw *m) {
     qw_mv(m, &L->wv, m->xb, vc);   qw_add_bias(vc, &L->bv, kvd);
     if (L->qn.p) for (int h = 0; h < m->n_head; h++) qw_rmsnorm(m->q + h * hd, m->q + h * hd, (const float *)L->qn.p, hd, m->eps);
     if (L->kn.p) for (int h = 0; h < m->n_kv; h++) qw_rmsnorm(kc + h * hd, kc + h * hd, (const float *)L->kn.p, hd, m->eps);
+    int first = 0;                                           /* the oldest token this layer looks at */
+    if (m->arch == QW_GEMMA3) {                              /* every sixth layer sees everything */
+        int local = l % 6 != 5;
+        qw_angles(m, local ? m->invl : m->invf);
+        if (local && m->pos >= m->window) first = m->pos - m->window + 1;
+    }
     qw_rope(m, m->q, m->n_head);
     qw_rope(m, kc, m->n_kv);
 
@@ -772,7 +1009,7 @@ int qw_step(struct qw *m) {
         const float *qh = m->q + h * hd;
         int kvh = h / group;
         float mx = -1e30f;
-        for (int t = 0; t <= m->pos; t++) {
+        for (int t = first; t <= m->pos; t++) {
             const float *k = kbase + (qu32)t * (qu32)kvd + kvh * hd;
             float s = 0;
             for (int i = 0; i < hd; i++) s += qh[i] * k[i];
@@ -781,11 +1018,11 @@ int qw_step(struct qw *m) {
             if (s > mx) mx = s;
         }
         float sum = 0;
-        for (int t = 0; t <= m->pos; t++) { m->att[t] = qw_expf(m->att[t] - mx); sum += m->att[t]; }
+        for (int t = first; t <= m->pos; t++) { m->att[t] = qw_expf(m->att[t] - mx); sum += m->att[t]; }
         float inv = 1.0f / sum;
         float *o = m->xb + h * hd;
         for (int i = 0; i < hd; i++) o[i] = 0;
-        for (int t = 0; t <= m->pos; t++) {
+        for (int t = first; t <= m->pos; t++) {
             const float *v = vbase + (qu32)t * (qu32)kvd + kvh * hd;
             float a = m->att[t] * inv;
             for (int i = 0; i < hd; i++) o[i] += a * v[i];
@@ -793,15 +1030,21 @@ int qw_step(struct qw *m) {
     }
     if (qw_quantized(&L->wo)) qw_quant(m, m->xb, m->qdim);
     qw_mv(m, &L->wo, m->xb, m->xb2);
+    if (L->pan.p) qw_rmsnorm(m->xb2, m->xb2, (const float *)L->pan.p, dim, m->eps);
     for (int i = 0; i < dim; i++) m->x[i] += m->xb2[i];
 
     qw_rmsnorm(m->xb, m->x, (const float *)L->fn.p, dim, m->eps);
     qw_quant(m, m->xb, dim);
     qw_mv(m, &L->wg, m->xb, m->hb);
     qw_mv(m, &L->wu, m->xb, m->hb2);
-    for (int i = 0; i < m->ffn; i++) { float g = m->hb[i]; m->hb[i] = g / (1.0f + qw_expf(-g)) * m->hb2[i]; }
+    int gelu = m->arch == QW_GEMMA3;                         /* Gemma: GELU; the others: SiLU */
+    for (int i = 0; i < m->ffn; i++) {
+        float g = m->hb[i], z = gelu ? 1.5957691f * (g + 0.044715f * g * g * g) : g;
+        m->hb[i] = g / (1.0f + qw_expf(-z)) * m->hb2[i];
+    }
     if (qw_quantized(&L->wd)) qw_quant(m, m->hb, m->ffn);
     qw_mv(m, &L->wd, m->hb, m->xb2);
+    if (L->pfn.p) qw_rmsnorm(m->xb2, m->xb2, (const float *)L->pfn.p, dim, m->eps);
     for (int i = 0; i < dim; i++) m->x[i] += m->xb2[i];
     m->layer++;
     return 0;
@@ -857,20 +1100,55 @@ int qw_sample(struct qw *m) {
 static void qw_q(struct qw *m, int t) { if (m->qn < QW_QUEUE) m->queue[m->qn++] = t; }
 static void qw_qtext(struct qw *m, const char *s) { m->qn += qw_encode(m, s, m->queue + m->qn, QW_QUEUE - m->qn); }
 
+static int qw_has(const char *name, const char *word) {        /* word in name, ignoring case */
+    for (; *name; name++) {
+        int i = 0;
+        while (word[i] && qw_lower((qu8)name[i]) == (qu8)word[i]) i++;
+        if (!word[i]) return 1;
+    }
+    return 0;
+}
+/* what to call the model, and what to tell it about itself */
+const char *qw_family(const struct qw *m) {
+    if (m->arch == QW_GEMMA3) return "gemma";
+    if (m->arch == QW_QWEN2 || m->arch == QW_QWEN3) return "qwen";
+    return qw_has(m->name, "smollm") ? "smollm" : "llama";
+}
+const char *qw_system(const struct qw *m) {
+    if (m->arch == QW_GEMMA3) return "";
+    if (m->arch == QW_QWEN2 || m->arch == QW_QWEN3) return "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+    if (qw_has(m->name, "smollm")) return "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
+    return "You are a helpful assistant.";
+}
+
+/* the start and the end of one message */
+static void qw_open(struct qw *m, const char *role) {
+    if (m->tmpl == QW_LLAMA3) { qw_q(m, m->head_start); qw_qtext(m, role); qw_q(m, m->head_end); qw_q(m, m->nl); qw_q(m, m->nl); return; }
+    qw_q(m, m->im_start);
+    qw_qtext(m, m->tmpl == QW_GEMMA && role[0] == 'a' ? "model" : role);
+    qw_q(m, m->nl);
+}
+static void qw_close(struct qw *m) { qw_q(m, m->im_end); if (m->tmpl != QW_LLAMA3) qw_q(m, m->nl); }
+
 /* forget the conversation and start a new one */
 void qw_chat_reset(struct qw *m, const char *system) {
     m->pos = 0; m->qn = m->qi = 0; m->inflight = m->have_logits = m->pending_end = 0; m->n_recent = 0;
+    m->sys_first[0] = 0;
+    if (m->bos >= 0) qw_q(m, m->bos);
     if (system && system[0]) {
-        qw_q(m, m->im_start); qw_qtext(m, "system\n"); qw_qtext(m, system); qw_q(m, m->im_end); qw_q(m, m->nl);
+        if (m->tmpl == QW_GEMMA) qw_copy(m->sys_first, sizeof m->sys_first, system);
+        else { qw_open(m, "system"); qw_qtext(m, system); qw_close(m); }
     }
 }
 
 /* the user says something; the reply follows from qw_chat_work */
 void qw_chat_user(struct qw *m, const char *text) {
     if (m->qi >= m->qn) m->qn = m->qi = 0;
-    if (m->pending_end) { qw_q(m, m->im_end); qw_q(m, m->nl); m->pending_end = 0; }
-    qw_q(m, m->im_start); qw_qtext(m, "user\n"); qw_qtext(m, text); qw_q(m, m->im_end); qw_q(m, m->nl);
-    qw_q(m, m->im_start); qw_qtext(m, "assistant\n");
+    if (m->pending_end) { qw_close(m); m->pending_end = 0; }
+    qw_open(m, "user");
+    if (m->sys_first[0]) { qw_qtext(m, m->sys_first); qw_qtext(m, "\n\n"); m->sys_first[0] = 0; }
+    qw_qtext(m, text); qw_close(m);
+    qw_open(m, "assistant");
     m->n_gen = 0; m->have_logits = 0;
 }
 
